@@ -1,0 +1,49 @@
+<script>
+(() => {
+  const main = document.querySelector('[data-testid="stMainBlockContainer"]');
+  if (!main) return;
+  if (main.echoUploadObserver) main.echoUploadObserver.disconnect();
+  const phrases = new Map([
+    ["Upload", "选择文件"], ["Browse files", "选择文件"],
+    ["Drag and drop file here", "将工作簿拖到这里"],
+    ["Drag and drop files here", "将工作簿拖到这里"],
+    ["Drag and drop a file here", "将工作簿拖到这里"],
+    ["file upload", "选择课程工作簿"], ["Remove file", "移除文件"],
+  ]);
+  let mounted = false;
+  function translate() {
+    const uploader = main.querySelector('[data-testid="stFileUploader"]');
+    if (!uploader) {
+      if (mounted) observer.disconnect();
+      return;
+    }
+    mounted = true;
+    const zone = uploader.querySelector('[data-testid="stFileUploaderDropzone"]');
+    if (!zone) return;
+    const texts = document.createTreeWalker(zone, NodeFilter.SHOW_TEXT);
+    for (let node = texts.nextNode(); node; node = texts.nextNode()) {
+      const value = node.nodeValue.trim();
+      const translated = phrases.get(value);
+      if (translated) node.nodeValue = translated;
+    }
+    const instructions = zone.querySelector('[data-testid="stFileUploaderDropzoneInstructions"]');
+    for (const leaf of instructions ? instructions.querySelectorAll("span, small") : []) {
+      if (leaf.childElementCount) continue;
+      const limit = leaf.textContent.match(/(\d+)\s*MB per file/i);
+      if (!limit) continue;
+      const parts = [...leaf.childNodes].filter(part => part.nodeType === Node.TEXT_NODE);
+      parts.forEach((part, i) => { part.nodeValue = i === 0 ? "XLSX 文件，最大 " + limit[1] + " MB" : ""; });
+    }
+    for (const element of uploader.querySelectorAll('[aria-label], [title]')) {
+      for (const attr of ["aria-label", "title"]) {
+        const translated = phrases.get(element.getAttribute(attr));
+        if (translated) element.setAttribute(attr, translated);
+      }
+    }
+  }
+  const observer = new MutationObserver(translate);
+  main.echoUploadObserver = observer;
+  observer.observe(main, {childList:true, subtree:true, characterData:true});
+  translate();
+})();
+</script>

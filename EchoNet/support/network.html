@@ -1,0 +1,385 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<style>
+BOOK_COLORS_PLACEHOLDER
+*{box-sizing:border-box}
+body{margin:0;color:var(--ink);font:14px "Segoe UI","Microsoft YaHei",sans-serif}
+.panel{border:1px solid var(--line);border-radius:13px;background:var(--sheet);overflow:hidden}
+.bar,.tools,#animation{display:flex;gap:6px;align-items:center;flex-wrap:wrap}
+.bar{padding:9px 14px;justify-content:space-between}
+.bar{border-bottom:1px solid var(--line);min-height:46px}
+h2,h3,p{margin:0}h2{font-size:16px;letter-spacing:.015em}
+button{background:var(--sheet);border:1px solid var(--line);padding:5px 10px;border-radius:7px;
+  color:var(--ink);cursor:pointer;font:inherit;font-size:12px;min-height:29px}
+button:focus-visible,canvas:focus-visible,summary:focus-visible{outline:2px solid var(--blue);outline-offset:-2px}
+button:hover,button[aria-pressed=true]{background:var(--tint);border-color:var(--blue)}
+button:disabled{opacity:.5;cursor:default}
+#play{background:var(--ink);color:var(--sheet);border-color:var(--ink)}
+#animation{border-left:1px solid var(--line);padding-left:7px}
+[hidden]{display:none!important}
+.workspace{display:grid;grid-template-columns:minmax(0,1fr) clamp(170px,22%,242px);align-items:stretch}
+canvas{width:100%;min-width:0;height:clamp(450px,47vw,660px);display:block;touch-action:none;cursor:grab;
+  background-color:var(--sheet);background-image:radial-gradient(#273c5b 0.65px,transparent .85px);background-size:15px 15px}
+canvas:active{cursor:grabbing}
+aside{background:var(--paper);padding:19px 14px;border-left:1px solid var(--line);min-width:0;overflow-wrap:anywhere}
+aside h3{font-size:14px;margin-bottom:12px}
+aside p,details{margin:.42rem 0;line-height:1.55}
+aside .key{font-size:23px;line-height:1.1;font-weight:600;letter-spacing:-.03em;color:var(--blue)}
+.detail-tip,summary{font-size:12px;color:var(--muted)}
+summary{cursor:pointer}
+.tools details{position:relative}.tools details p{position:absolute;z-index:2;right:0;width:195px;padding:10px;background:var(--paper);border:1px solid var(--line);border-radius:8px}
+.group-row{display:grid;grid-template-columns:1fr auto;gap:4px 6px;font-size:12px;margin:11px 0}
+.group-row b{font-weight:600;font-variant-numeric:tabular-nums}
+.group-track{grid-column:1/-1;border-radius:2px;background:var(--tint);height:4px}
+.group-track i{height:100%;display:block;border-radius:2px}
+#legend{display:flex;gap:10px;align-items:center;flex-wrap:wrap}
+.dot{display:inline-block;width:9px;height:9px;border-radius:50%;margin-right:4px;vertical-align:baseline}
+.dot.active{background:var(--gold);outline:1px solid var(--ochre)}
+ .dot.received{background:#43D9A3}.dot.pending{background:var(--quiet)}
+@media(max-width:610px){
+  .workspace{grid-template-columns:1fr}aside{padding:12px 14px;border:0;border-top:1px solid var(--line)}
+  canvas{height:300px}aside h3{margin-bottom:6px}
+  .bar{padding:8px 10px}.bar{align-items:flex-start}
+}
+</style>
+<div class="panel">
+  <div class="bar">
+    <h2 id="graph-title">关系网络</h2><div class="tools">
+    <button id="zoomIn" aria-label="放大">＋</button><button id="zoomOut" aria-label="缩小">－</button>
+    <button id="fit">恢复视野</button>
+    <button id="focus" aria-pressed="false" disabled>仅看邻域</button>
+    <details><summary>读图说明</summary><p id="guide"></p></details>
+    <span id="animation" hidden>
+      <span id="legend"><span><i class="dot pending"></i>未接收</span><span><i class="dot received"></i>已接收</span><span><i class="dot active"></i>本轮激活</span></span><b id="round-label"></b>
+      <button id="play">播放</button><button id="pause">暂停</button>
+      <button id="step">单步</button><button id="reset">重置</button>
+    </span></div>
+  </div>
+  <div class="workspace">
+    <canvas tabindex="0" aria-label="交互式网络图，左右方向键选择节点，回车切换邻域，退出键清除选择"></canvas>
+    <aside><h3 id="detail-title">社群分布</h3><div id="details" aria-live="polite"></div></aside>
+  </div>
+</div>
+<script>
+const data = GRAPH_PAYLOAD;
+const canvas = document.querySelector("canvas");
+const context = canvas.getContext("2d");
+const nodes = new Map(data.nodes.map(node => [node.id, node]));
+const palette = data.palette, colors = data.colors;
+const activation = new Map(data.rounds.flatMap((group, i) => group.map(id => [id, i])));
+const outgoing = new Map(data.nodes.map(node => [node.id, []]));
+const incoming = new Map(data.nodes.map(node => [node.id, []]));
+for (const [a, b] of data.edges) {
+  outgoing.get(a).push(b);
+  incoming.get(b).push(a);
+}
+const $ = id => document.getElementById(id);
+$("graph-title").textContent = data.title;
+let round = 0, timer, selected = data.selected, zoom = 1, offsetX = 0, offsetY = 0, drag;
+let detailKey;
+let focused = false, visibleNodes = data.nodes, visibleEdges = data.edges, layout = new Map();
+const radius = node => 3.5 + Math.min(3.8, Math.sqrt(node.degree) * .80) + (node.important ? 3 : 0);
+const minDistance = 30; // Maximum diameter is 24 CSS pixels.
+$("animation").hidden = !data.rounds.length;
+$("guide").textContent = (data.bipartite ? "圆形代表用户，方形代表商品。" : "") +
+  "节点越大，连接越多。点选节点可查看邻居。";
+function neighbors(id) {
+  return new Set([...(outgoing.get(id) || []), ...(incoming.get(id) || [])]);
+}
+function place() {
+  const width = canvas.clientWidth;
+  const height = canvas.clientHeight;
+  if (!data.bipartite && data.nodes.length <= 550 && width > 90 && height > 90) {
+    const halfX=width/2-37, halfY=height/2-26;
+    const points=data.nodes.map(node=>({node, x:node.x*halfX, y:node.y*halfY}));
+    const bound=(v,limit)=>Math.max(-limit,Math.min(limit,v));
+    for(let pass=0;pass<65;pass++){
+      let moved=false;
+      for(let i=0;i<points.length;i++){
+        const a=points[i];
+        for(let j=i+1;j<points.length;j++){
+          const b=points[j], clearance=radius(a.node)+radius(b.node)+22;
+          let dx=b.x-a.x,dy=b.y-a.y,dist=Math.hypot(dx,dy);
+          if(dist>=clearance-.1) continue;
+          if(dist<.001){const angle=(i+2*j)*2.4;dx=Math.cos(angle)*.001;dy=Math.sin(angle)*.001;dist=.001;}
+          const push=(clearance-dist)/(2*dist);
+          a.x=bound(a.x-dx*push,halfX);a.y=bound(a.y-dy*push,halfY);
+          b.x=bound(b.x+dx*push,halfX);b.y=bound(b.y+dy*push,halfY);moved=true;
+        }
+      }
+      if(!moved) break;
+    }
+    layout=new Map(points.map(p=>[p.node.id,[p.x,p.y]]));
+  } else {
+    layout=new Map(data.nodes.map(n=>[n.id,[n.x*(width/2-30), n.y*(height/2-25)]]));
+  }
+}
+function point(id) {
+  const [x, y] = layout.get(id);
+  return [canvas.clientWidth / 2 + offsetX + x * zoom, canvas.clientHeight / 2 + offsetY + y * zoom];
+}
+function drawLabels(items) {
+  const boxes = [];
+  context.font = '500 12px "Microsoft YaHei", "PingFang SC", system-ui, sans-serif';
+  const intersects = (a, b) => a.x < b.x + b.w && a.x + a.w > b.x &&
+                               a.y < b.y + b.h && a.y + a.h > b.y;
+  const pinned = node => node.label === "王玲莉";
+  const priority = [...items].sort((a, b) => pinned(b.node) - pinned(a.node) || (b.node.id === selected) - (a.node.id === selected) ||
+                                               b.opacity - a.opacity ||
+                                               b.node.degree - a.node.degree);
+  for (const {node, x, y, r, opacity} of priority) {
+    const w = Math.ceil(context.measureText(node.label).width) + 8;
+    const candidates = [
+      {x:x+r+3,y:y-8,w,h:16}, {x:x-w/2,y:y+r+3,w,h:16},
+      {x:x-r-w-3,y:y-8,w,h:16}, {x:x-w/2,y:y-r-19,w,h:16},
+      {x:x+r,y:y-r-16,w,h:16}, {x:x-w-r,y:y+r,w,h:16},
+      {x:x-w-r,y:y-r-16,w,h:16}, {x:x+r,y:y+r,w,h:16}
+    ];
+    let box = candidates.find(candidate =>
+      candidate.x >= 0 && candidate.y >= 0 &&
+      candidate.x + candidate.w <= canvas.clientWidth && candidate.y + candidate.h <= canvas.clientHeight &&
+      !boxes.some(other => intersects(candidate, other)) &&
+      !items.some(other => intersects(candidate,
+        {x:other.x-other.r,y:other.y-other.r,w:2*other.r,h:2*other.r})));
+    if (!box && pinned(node) && x>=0 && y>=0 && x<=canvas.clientWidth && y<=canvas.clientHeight) {
+      box = {x:Math.max(0,Math.min(x+r+3,canvas.clientWidth-w)),y:Math.max(0,Math.min(y-8,canvas.clientHeight-16)),w,h:16};
+    }
+    if (!box) continue;
+    boxes.push(box);
+    context.globalAlpha = pinned(node) ? 1 : opacity;
+    context.fillStyle = colors.sheet;
+    context.fillRect(box.x, box.y, box.w, box.h);
+    context.fillStyle = colors.ink;
+    context.fillText(node.label, box.x + 4, box.y + 12);
+  }
+  context.globalAlpha = 1;
+}
+function draw() {
+  const dpr = devicePixelRatio || 1;
+  const width = Math.round(canvas.clientWidth * dpr);
+  const height = Math.round(canvas.clientHeight * dpr);
+  if (canvas.width !== width || canvas.height !== height) {
+    canvas.width = width;
+    canvas.height = height;
+  }
+  context.setTransform(dpr, 0, 0, dpr, 0, 0);
+  context.clearRect(0, 0, canvas.clientWidth, canvas.clientHeight);
+  const adjacent = neighbors(selected);
+  for (const [from, to] of visibleEdges) {
+    const [x, y] = point(from);
+    const [u, v] = point(to);
+    const angle = Math.atan2(v - y, u - x);
+    const reciprocal = data.directed && outgoing.get(to).includes(from);
+    const bend = reciprocal ? 2.5 : 0;
+    const mx = (x + u) / 2 - Math.sin(angle) * bend;
+    const my = (y + v) / 2 + Math.cos(angle) * bend;
+    const tangent = Math.atan2(v - my, u - mx);
+    const r = radius(nodes.get(to)) + 1;
+    const endX = u - Math.cos(tangent) * r;
+    const endY = v - Math.sin(tangent) * r;
+    const emphasized = from === selected || to === selected;
+    context.strokeStyle = emphasized ? colors.blue : "#AABCD5";
+    context.fillStyle = context.strokeStyle;
+    const inNeighborhood = adjacent.has(from) && adjacent.has(to);
+    context.globalAlpha = emphasized ? .95 : selected && !inNeighborhood ? .12 : .55;
+    context.lineWidth = emphasized ? 1.8 : 1.15;
+    context.beginPath();
+    context.moveTo(x-Math.sin(angle)*bend,y+Math.cos(angle)*bend);
+    context.lineTo(endX-Math.sin(angle)*bend,endY+Math.cos(angle)*bend);
+    context.stroke();
+    if (data.directed) {
+      context.beginPath();
+      context.moveTo(endX, endY);
+      context.lineTo(endX - 7 * Math.cos(tangent - .46), endY - 7 * Math.sin(tangent - .46));
+      context.lineTo(endX - 7 * Math.cos(tangent + .46), endY - 7 * Math.sin(tangent + .46));
+      context.fill();
+    }
+  }
+  const positioned = visibleNodes.map(node => {
+    const [x,y] = point(node.id);
+    const opacity = selected && selected !== node.id && !adjacent.has(node.id) ? .23 : 1;
+    return {node,x,y,r:radius(node),opacity};
+  });
+  for (const {node,x,y,r,opacity} of positioned) {
+    const active = activation.get(node.id);
+    context.globalAlpha = opacity;
+    context.fillStyle = data.rounds.length ?
+      (active === round ? colors.gold : active < round ? "#43D9A3" : colors.quiet) :
+      palette[(node.group - 1) % palette.length];
+    context.beginPath();
+    if (node.kind === "商品") context.roundRect(x-r, y-r, 2*r, 2*r, 3);
+    else context.arc(x, y, r, 0, Math.PI * 2);
+    context.fill();
+    context.strokeStyle = node.id === selected ? colors.gold : active === round ? colors.ochre : colors.sheet;
+    context.lineWidth = node.id === selected ? 2 : 1;
+    context.stroke();
+    if (active === round || node.id === selected) {
+      context.beginPath();context.arc(x,y,r+2.4,0,Math.PI*2);context.strokeStyle=colors.ochre;
+      context.lineWidth=1;context.stroke();
+    }
+  }
+  context.globalAlpha = 1;
+  drawLabels(positioned);
+  const node = nodes.get(selected);
+  const cumulative = [...activation.values()].filter(value => value <= round).length;
+  renderDetails(node, adjacent, cumulative);
+  if (data.rounds.length) $("round-label").textContent = "第 " + round + " 轮";
+}
+function renderDetails(node, adjacent, cumulative) {
+  const key = JSON.stringify([selected,focused,round]);
+  if (detailKey === key) return;
+  detailKey = key;
+  const box = $("details");
+  box.replaceChildren();
+  function line(tag, text, className="", parent=box) {
+    const el=document.createElement(tag);el.textContent=text;el.className=className;parent.append(el);return el;
+  }
+  if (node) {
+    $("detail-title").textContent="节点详情";
+    line("p",node.label,"key");
+    line("p",node.kind || "社群 " + node.group);
+    line("p", data.directed ? "入度 " + incoming.get(node.id).length + "　出度 " + outgoing.get(node.id).length :
+                              "度数 " + node.degree);
+    line("p","直接邻居 " + adjacent.size + " 人");
+    const ids=[...adjacent].sort();
+    line("p",ids.slice(0,8).map(id=>nodes.get(id).label).join("、") || "暂无相邻节点","detail-tip");
+    if(ids.length>8){
+      const more=document.createElement("details");box.append(more);
+      line("summary","查看其余 "+(ids.length-8)+" 个邻居","",more);
+      line("p",ids.slice(8).map(id=>nodes.get(id).label).join("、"),"detail-tip",more);
+    }
+  } else if (data.rounds.length) {
+    $("detail-title").textContent="当前传播轮次";
+    line("p","第 "+round+" 轮","key");
+    line("p","本轮新增 "+data.rounds[round].length+" 人");
+    line("p","累计接收 "+cumulative+" / "+nodes.size+" 人");
+    line("p","覆盖率 "+(100*cumulative/nodes.size).toFixed(1)+"%");
+  } else {
+    const counts = new Map();
+    for (const n of visibleNodes) counts.set(n.group,(counts.get(n.group)||0)+1);
+    $("detail-title").textContent=data.bipartite ? "节点类型" : "社群分布";
+    const ordered=[...counts].sort((a,b)=>b[1]-a[1] || a[0]-b[0]);
+    for (const [group,count] of ordered) {
+      const row=line("div","","group-row");
+      const label=line("span",data.bipartite ? (group===1 ? "用户":"商品") : "社群 "+group,"",row);
+      if (!data.bipartite) {
+        const members=document.createElement("details");
+        label.replaceWith(members);
+        const title=document.createElement("summary");
+        title.append(label);members.append(title);
+        line("p",visibleNodes.filter(n=>n.group===group).map(n=>n.label).join("、"),"",members);
+      }
+      const dot=document.createElement("i");
+      dot.className="dot";dot.style.background=palette[(group-1)%palette.length];label.prepend(dot);
+      line("b",count+" 人　"+(100*count/visibleNodes.length).toFixed(1)+"%","",row);
+      const track=line("span","","group-track",row);
+      const mark=line("i","","",track);
+      mark.style.width=(100*count/visibleNodes.length)+"%";mark.style.background=palette[(group-1)%palette.length];
+    }
+    if(!data.bipartite){
+      $("detail-title").textContent="社群分布（"+ordered.length+"）";
+      line("p","全网模块度　"+(data.modularity==null?"不可计算":data.modularity.toFixed(3)));
+
+    }
+  }
+}
+function refresh() {
+  const included = neighbors(selected);
+  included.add(selected);
+  visibleNodes = focused ? data.nodes.filter(node => included.has(node.id)) : data.nodes;
+  visibleEdges = focused ? data.edges.filter(([a,b]) => included.has(a) && included.has(b)) : data.edges;
+  $("focus").disabled = !nodes.has(selected);
+  $("focus").setAttribute("aria-pressed", String(focused));
+  draw();
+}
+function pause() { clearInterval(timer); timer = undefined; draw(); }
+function step() {
+  if (round + 1 >= data.rounds.length) { pause(); return; }
+  round++;
+  if (round + 1 >= data.rounds.length) { pause(); return; }
+  draw();
+}
+$("play").onclick = () => { if (!timer) {timer = setInterval(step, 730); draw();} };
+$("pause").onclick = pause;
+$("step").onclick = () => { pause(); step(); };
+$("reset").onclick = () => { pause(); round = 0; draw(); };
+$("focus").onclick = () => { focused = !focused; zoom = 1; offsetX = offsetY = 0; refresh(); };
+function changeZoom(factor) { zoom = Math.max(1, Math.min(5, zoom * factor)); draw(); }
+$("zoomIn").onclick = () => changeZoom(1.2);
+$("zoomOut").onclick = () => changeZoom(1 / 1.2);
+$("fit").onclick = () => { zoom = 1; offsetX = offsetY = 0; draw(); };
+canvas.addEventListener("wheel", event => {
+  if (!event.ctrlKey) return;
+  event.preventDefault();
+  changeZoom(event.deltaY > 0 ? .9 : 1.1);
+}, {passive:false});
+canvas.onpointerdown = event => {
+  canvas.setPointerCapture(event.pointerId);
+  const hit=visibleNodes.find(n=>{const [x,y]=point(n.id);return Math.hypot(event.offsetX-x,event.offsetY-y)<=radius(n)+2});
+  drag = {node:hit,startX:event.offsetX, startY:event.offsetY, x:offsetX, y:offsetY};
+};
+canvas.onpointermove = event => {
+  if (!drag) {
+    const hit=visibleNodes.find(n=>{
+      const [x,y]=point(n.id);
+      return Math.hypot(event.offsetX-x,event.offsetY-y)<=radius(n)+3;
+    });
+    canvas.title=hit ? hit.label : "";
+    return;
+  }
+  const dx = event.offsetX - drag.startX, dy = event.offsetY - drag.startY;
+  if (Math.hypot(dx, dy) < 4 && !drag.moved) return;
+  drag.moved = true;
+  if(drag.node){
+    layout.set(drag.node.id,[(event.offsetX-canvas.clientWidth/2-offsetX)/zoom,(event.offsetY-canvas.clientHeight/2-offsetY)/zoom]);draw();return;
+  }
+  offsetX = drag.x + dx;
+  offsetY = drag.y + dy;
+  draw();
+};
+canvas.onpointerup = event => {
+  if (!drag) return;
+  if (!drag.moved) {
+    const clicked = visibleNodes.find(node => {
+      const [x,y] = point(node.id);
+      return Math.hypot(event.offsetX-x,event.offsetY-y) <= radius(node)+2;
+    });
+    selected = clicked && clicked.id !== selected ? clicked.id : undefined;
+    if (!selected) focused = false;
+  }
+  if(drag.node && drag.moved){drag=undefined;draw();return;}
+  drag = undefined;
+  refresh();
+};
+canvas.onpointercancel = () => { drag = undefined; };
+canvas.onkeydown = event => {
+  if (event.key === "Escape") { selected = undefined; focused = false; }
+  else if (event.key === "Enter" && selected) { focused = !focused; }
+  else if (["ArrowLeft","ArrowRight"].includes(event.key) && visibleNodes.length) {
+    const i=visibleNodes.findIndex(n=>n.id===selected);
+    selected=visibleNodes[(Math.max(-1,i)+(event.key==="ArrowRight"?1:-1)+visibleNodes.length)%visibleNodes.length].id;
+  } else return;
+  event.preventDefault();refresh();
+};
+place();
+refresh();
+if (selected && layout.has(selected)) {
+  const [x, y] = point(selected);
+  if (x < 18 || y < 18 || x > canvas.clientWidth - 18 || y > canvas.clientHeight - 18) {
+    offsetX = canvas.clientWidth / 2 - x;
+    offsetY = canvas.clientHeight / 2 - y;
+    draw();
+  }
+}
+let layoutWidth = canvas.clientWidth, layoutHeight = canvas.clientHeight;
+new ResizeObserver(() => {
+  if (canvas.clientWidth === layoutWidth && canvas.clientHeight === layoutHeight) return;
+  layoutWidth = canvas.clientWidth;
+  layoutHeight = canvas.clientHeight;
+  place();
+  draw();
+}).observe(canvas);
+</script>
+</html>
